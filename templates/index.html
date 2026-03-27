@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sudoku</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #1a1a2e;
+      color: #e0e0e0;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      gap: 24px;
+      padding: 20px;
+    }
+
+    h1 {
+      font-size: 2rem;
+      letter-spacing: 4px;
+      color: #a0c4ff;
+      text-transform: uppercase;
+    }
+
+    /* ── Grid ── */
+    #sudoku-grid {
+      display: grid;
+      grid-template-columns: repeat(9, 1fr);
+      gap: 2px;
+      background: #a0c4ff;
+      border: 3px solid #a0c4ff;
+      border-radius: 4px;
+      padding: 2px;
+      user-select: none;
+    }
+
+    .cell {
+      width: 56px;
+      height: 56px;
+      background: #16213e;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.6rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.1s;
+      position: relative;
+      outline: none;
+    }
+
+    /* Thicker borders between 3x3 boxes */
+    .cell[data-col="2"], .cell[data-col="5"] { border-right: 3px solid #a0c4ff; }
+    .cell[data-row="2"], .cell[data-row="5"] { border-bottom: 3px solid #a0c4ff; }
+
+    .cell:hover { background: #1e3a5f; }
+
+    .cell.selected {
+      background: #2d5a8e !important;
+      outline: 2px solid #a0c4ff;
+      z-index: 1;
+    }
+
+    .cell.locked {
+      color: #a0c4ff;
+      cursor: default;
+    }
+
+    .cell.invalid {
+      background: #5a1a1a !important;
+      color: #ff6b6b !important;
+    }
+
+    .cell.invalid.selected {
+      background: #7a2a2a !important;
+    }
+
+    .cell.locked::after {
+      content: '🔒';
+      position: absolute;
+      bottom: 1px;
+      right: 2px;
+      font-size: 0.45rem;
+      opacity: 0.7;
+    }
+
+    /* ── Controls ── */
+    #controls {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    button {
+      padding: 10px 22px;
+      border: 2px solid #a0c4ff;
+      border-radius: 6px;
+      background: transparent;
+      color: #a0c4ff;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      letter-spacing: 1px;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    button:hover {
+      background: #a0c4ff;
+      color: #1a1a2e;
+    }
+
+    button:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    /* ── Status message ── */
+    #status {
+      font-size: 1rem;
+      min-height: 1.4em;
+      color: #a0c4ff;
+      letter-spacing: 1px;
+    }
+
+    #status.solved { color: #6bff8e; }
+    #status.error  { color: #ff6b6b; }
+
+    /* ── Hint ── */
+    #hint {
+      font-size: 0.78rem;
+      color: #606080;
+    }
+  </style>
+</head>
+<body>
+  <h1>Sudoku</h1>
+
+  <div id="sudoku-grid"></div>
+
+  <div id="controls">
+    <button id="btn-clear">Clear</button>
+    <button id="btn-undo">Undo (Ctrl+Z)</button>
+    <button id="btn-redo">Redo (Ctrl+Y)</button>
+    <button id="btn-check">Check</button>
+  </div>
+
+  <div id="status"></div>
+  <div id="hint">Click a cell • Type 1–9 or scroll • Right-click to lock/unlock • Delete/Backspace to clear cell</div>
+
+  <script>
+  (() => {
+    // ── State ───────────────────────────────────────────────
+    const ROWS = 9, COLS = 9;
+
+    // board[r][c] = 0 (empty) or 1-9
+    let board = Array.from({ length: ROWS }, () => new Array(COLS).fill(0));
+    // locked[r][c] = true/false
+    let locked = Array.from({ length: ROWS }, () => new Array(COLS).fill(false));
+
+    // undo/redo stacks – each entry is a snapshot { board, locked }
+    let undoStack = [];
+    let redoStack = [];
+
+    let selectedCell = null; // { r, c }
+    let invalidSet = new Set(); // "r,c" strings
+
+    // ── DOM ─────────────────────────────────────────────────
+    const grid    = document.getElementById('sudoku-grid');
+    const status  = document.getElementById('status');
+    const btnClear = document.getElementById('btn-clear');
+    const btnUndo  = document.getElementById('btn-undo');
+    const btnRedo  = document.getElementById('btn-redo');
+    const btnCheck = document.getElementById('btn-check');
+
+    // Build grid cells
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const cell = document.createElement('div');
+        cell.className = 'cell';
+        cell.dataset.row = r;
+        cell.dataset.col = c;
+        cell.tabIndex = -1;
+
+        cell.addEventListener('click', () => selectCell(r, c));
+        cell.addEventListener('contextmenu', e => { e.preventDefault(); toggleLock(r, c); });
+        cell.addEventListener('wheel', e => { e.preventDefault(); onWheel(r, c, e.deltaY); }, { passive: false });
+
+        grid.appendChild(cell);
+      }
+    }
+
+    // ── Helpers ─────────────────────────────────────────────
+
+    function snapshot() {
+      return {
+        board:  board.map(row => [...row]),
+        locked: locked.map(row => [...row]),
+      };
+    }
+
+    function pushUndo() {
+      undoStack.push(snapshot());
+      redoStack = [];
+      updateButtonStates();
+    }
+
+    function applySnapshot(s) {
+      board  = s.board.map(row => [...row]);
+      locked = s.locked.map(row => [...row]);
+      clearInvalid();
+      renderAll();
+    }
+
+    function updateButtonStates() {
+      btnUndo.disabled = undoStack.length === 0;
+      btnRedo.disabled = redoStack.length === 0;
+    }
+
+    function cellEl(r, c) {
+      return grid.querySelector(`.cell[data-row="${r}"][data-col="${c}"]`);
+    }
+
+    function renderCell(r, c) {
+      const el = cellEl(r, c);
+      if (!el) return;
+      const val = board[r][c];
+      el.textContent = val === 0 ? '' : String(val);
+      el.classList.toggle('locked', locked[r][c]);
+      el.classList.toggle('invalid', invalidSet.has(`${r},${c}`));
+      el.classList.toggle('selected',
+        selectedCell !== null && selectedCell.r === r && selectedCell.c === c);
+    }
+
+    function renderAll() {
+      for (let r = 0; r < ROWS; r++)
+        for (let c = 0; c < COLS; c++)
+          renderCell(r, c);
+    }
+
+    function clearInvalid() {
+      invalidSet.clear();
+      status.textContent = '';
+      status.className = '';
+    }
+
+    // ── Interactions ─────────────────────────────────────────
+
+    function selectCell(r, c) {
+      selectedCell = { r, c };
+      clearInvalid();
+      renderAll();
+    }
+
+    function toggleLock(r, c) {
+      pushUndo();
+      locked[r][c] = !locked[r][c];
+      // If we just locked the cell and it has no value, also deselect
+      renderAll();
+    }
+
+    function setValueAt(r, c, val) {
+      if (locked[r][c]) return;
+      pushUndo();
+      board[r][c] = val;
+      clearInvalid();
+      renderCell(r, c);
+    }
+
+    function onWheel(r, c, deltaY) {
+      if (locked[r][c]) return;
+      selectCell(r, c);
+      const cur = board[r][c];
+      let next;
+      if (deltaY < 0) {
+        // scroll up → increase
+        next = cur === 9 ? 1 : cur + 1;
+      } else {
+        // scroll down → decrease (0 wraps to 9, 1 clears to 0)
+        next = cur === 0 ? 9 : (cur === 1 ? 0 : cur - 1);
+      }
+      setValueAt(r, c, next);
+    }
+
+    function handleKeyDown(e) {
+      // Global shortcuts
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        doUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+        e.preventDefault();
+        doRedo();
+        return;
+      }
+
+      if (!selectedCell) return;
+      const { r, c } = selectedCell;
+
+      if (e.key >= '1' && e.key <= '9') {
+        setValueAt(r, c, parseInt(e.key));
+      } else if (e.key === '0' || e.key === 'Delete' || e.key === 'Backspace') {
+        setValueAt(r, c, 0);
+      } else if (e.key === 'ArrowRight') { e.preventDefault(); selectCell(r, Math.min(c + 1, 8)); }
+      else if (e.key === 'ArrowLeft')  { e.preventDefault(); selectCell(r, Math.max(c - 1, 0)); }
+      else if (e.key === 'ArrowDown')  { e.preventDefault(); selectCell(Math.min(r + 1, 8), c); }
+      else if (e.key === 'ArrowUp')    { e.preventDefault(); selectCell(Math.max(r - 1, 0), c); }
+    }
+
+    function doClear() {
+      pushUndo();
+      for (let r = 0; r < ROWS; r++)
+        for (let c = 0; c < COLS; c++)
+          if (!locked[r][c]) board[r][c] = 0;
+      clearInvalid();
+      renderAll();
+    }
+
+    function doUndo() {
+      if (undoStack.length === 0) return;
+      redoStack.push(snapshot());
+      applySnapshot(undoStack.pop());
+      updateButtonStates();
+    }
+
+    function doRedo() {
+      if (redoStack.length === 0) return;
+      undoStack.push(snapshot());
+      applySnapshot(redoStack.pop());
+      updateButtonStates();
+    }
+
+    async function doCheck() {
+      const payload = { board };
+      try {
+        const res = await fetch('/check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        invalidSet.clear();
+        data.invalid.forEach(({ row, col }) => invalidSet.add(`${row},${col}`));
+        renderAll();
+
+        if (data.solved) {
+          status.textContent = '🎉 Solved correctly!';
+          status.className = 'solved';
+        } else if (data.invalid.length > 0) {
+          status.textContent = `${data.invalid.length} conflict${data.invalid.length !== 1 ? 's' : ''} found – highlighted in red`;
+          status.className = 'error';
+        } else {
+          status.textContent = 'No conflicts so far – keep going!';
+          status.className = '';
+        }
+      } catch (err) {
+        status.textContent = 'Error contacting server.';
+        status.className = 'error';
+      }
+    }
+
+    // ── Event listeners ──────────────────────────────────────
+    document.addEventListener('keydown', handleKeyDown);
+    btnClear.addEventListener('click', doClear);
+    btnUndo.addEventListener('click', doUndo);
+    btnRedo.addEventListener('click', doRedo);
+    btnCheck.addEventListener('click', doCheck);
+
+    // ── Init ────────────────────────────────────────────────
+    updateButtonStates();
+    renderAll();
+  })();
+  </script>
+</body>
+</html>
